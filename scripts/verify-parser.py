@@ -121,6 +121,67 @@ def main() -> int:
     found = ns["_parse_findings"](raw)
     ok &= check("no findings from quoted diff lines", found == [], str([f["file"] for f in found]))
 
+    # Spec 004 — codex 0.17x titled shape, recorded live: "- [P1] Title —
+    # /abs/path/file:41-47" plus an indented body, the whole final message
+    # printed TWICE. Before the fix parsed_findings was [] and the legacy grep
+    # counted each finding twice (P2 = 10 for 5 findings).
+    raw = (FIXTURES / "codex-titled.txt").read_text()
+    print("codex-titled.txt (codex 0.17x: [Pn] title — /abs/path:start-end)")
+    parsed = ns["_parse_findings"](raw, "/home/dev/project")
+    ok &= check("6 distinct findings parsed (duplicate copy dropped)", len(parsed) == 6, f"got {len(parsed)}")
+    if len(parsed) == 6:
+        first = parsed[0]
+        ok &= check(
+            "priorities are P1 then 5 x P2",
+            [f["priority"] for f in parsed] == ["P1"] + ["P2"] * 5,
+            str([f["priority"] for f in parsed]),
+        )
+        ok &= check(
+            "absolute path made repo-relative, line range captured",
+            (first["file"], first["line"], first["end_line"])
+            == (".agents/skills/review-setup/SKILL.md", 41, 47),
+            str((first["file"], first["line"], first["end_line"])),
+        )
+        ok &= check(
+            "title split at the em dash",
+            first["title"] == "Provide a reproducible Wingman hook installation path",
+            repr(first["title"]),
+        )
+        ok &= check(
+            "indented body captured",
+            (first["body"] or "").startswith("A fresh clone receives")
+            and (first["body"] or "").endswith("active hooks directory."),
+            repr(first["body"]),
+        )
+    without_root = ns["_parse_findings"](raw)
+    ok &= check(
+        "no root given: path kept as written",
+        bool(without_root) and without_root[0]["file"].startswith("/home/dev/project/"),
+        str(without_root[:1]),
+    )
+    ok &= check("counts are (1, 5, 0), not doubled", counts(ns, raw) == (1, 5, 0), str(counts(ns, raw)))
+
+    # The same shape with P0 (codex's top priority) and an en dash, no line.
+    found = ns["_parse_findings"]("- [P0] Data loss on retry – src/store.py\n  Body.\n")
+    ok &= check(
+        "P0 counts as P1; en dash and missing line accepted",
+        [(f["priority"], f["severity"], f["file"], f["line"]) for f in found]
+        == [("P1", "critical", "src/store.py", None)],
+        str(found),
+    )
+
+    # A quoted diff line of the titled shape is not a report.
+    found = ns["_parse_findings"]("+- [P1] Not a finding — src/a.py:1\n-[P2] Nor this — src/b.py:2\n")
+    ok &= check("diff-marked titled lines ignored", found == [], str(found))
+
+    # The legacy fixture is this same titled shape — it now parses, not only greps.
+    found = ns["_parse_findings"]((FIXTURES / "legacy-priority.txt").read_text())
+    ok &= check(
+        "legacy-priority.txt now parsed (P1, P2)",
+        [f["priority"] for f in found] == ["P1", "P2"],
+        str([f["priority"] for f in found]),
+    )
+
     print("\nverify-parser:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 

@@ -62,15 +62,15 @@ PRs. A deferral is an audit trail, not debt blocking the merge.
 
 <!-- CURRENT_HOOK_VERSION: keep in sync with the wingman-hook-version stamp in assets/pre-push.sample -->
 
-The current Wingman hook version is **6** (artifact schema 4). Before gathering findings, read the
+The current Wingman hook version is **7** (artifact schema 4). Before gathering findings, read the
 installed `pre-push` hook (the file containing the `# --- Wingman: Codex review`
 marker — check `git config core.hooksPath`, then `.git-hooks/`, `.githooks/`,
 `.husky/`, `.git/hooks/`) and find its `# wingman-hook-version: N` stamp.
 
-If `N` is missing or **less than 6**, surface a one-line, non-blocking notice
+If `N` is missing or **less than 7**, surface a one-line, non-blocking notice
 before continuing:
 
-> ⚠️ Your Wingman hook is v`N` (latest is v6). Run `/wingman:review-setup` to
+> ⚠️ Your Wingman hook is v`N` (latest is v7). Run `/wingman:review-setup` to
 > upgrade — it's in-place, keeps exactly one hook block, and preserves your
 > `.reviews/` data.
 
@@ -97,6 +97,12 @@ once what failed (the reason is in `review_outcome.reason`, the output in
 `raw_review`) and how to fix it (`codex login`, install the CLI). Such runs are
 logged in `_convergence.json` under `uncounted_runs` and never count toward the
 stop-rule.
+
+**A review without the prompt ran without the exemptions.** When
+`review_outcome.prompt_delivered` is `false` (hook v7+), the reviewer CLI
+rejected Wingman's prompt and reviewed with its defaults; the ids it never saw
+are in `exemptions_not_delivered`. Findings that match those exemptions are
+expected noise, not new work: say once that the reviewer CLI needs upgrading.
 
 
 Check `.reviews/` for files with `"status": "needs_categorization"`.

@@ -145,7 +145,7 @@ The hook builds a richer codex prompt that asks the reviewer to audit not just t
 > - If the diff touches `services/upgrade/`, audit `commands/apply.py`, `commands/upgrade.py`, `services/scaffold/` for the same kinds of bugs.
 > - If the diff touches snapshot/restore logic, audit ALL snapshot-write call sites + ALL restore-call sites.
 
-The prompt is written to a temp file and passed via `codex review --prompt-file <path>`. If the installed codex CLI doesn't support `--prompt-file`, the hook falls back to the v2-style invocation with no prompt file — guaranteeing v3 never regresses behaviour for older codex installs.
+The prompt is written to a temp file and piped to `codex review -` on stdin. (v3 to v6 passed it as `--prompt-file <path>`, an option codex never had, so the fallback reviewed with no prompt and the exemptions were silently dropped. Hook v7 fixed this; see [`specs/004-codex-prompt-and-titled-findings`](../specs/004-codex-prompt-and-titled-findings/).) codex refuses `--base` together with a prompt, so the prompt names the base itself. Only a codex that rejects the prompt with a usage error falls back to a plain `--base` review, and that artifact records `review_outcome.prompt_delivered: false`.
 
 This is a prompt-engineering change, not a code change. Bigger per-round prompts close more findings per round → fewer total rounds.
 

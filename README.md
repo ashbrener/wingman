@@ -73,13 +73,26 @@ Wingman has **two things that version independently**:
 - **The plugin / skills** (Claude Code) — updated via `/plugin update wingman` when the plugin `version` is bumped. Community-marketplace installs pick this up automatically: the catalog re-pins on each release and syncs nightly.
 - **The `pre-push` hook** (installed in each repo) — updated by re-running setup. **Updating the plugin does _not_ touch an already-installed hook** — re-run `/wingman:review-setup` in the repo to upgrade it. (The `review-loop` skill also warns you when your hook is behind.)
 
-The Wingman block in your `pre-push` hook carries a `# wingman-hook-version: N` stamp (currently `6`). Re-running the installer — `/wingman:review-setup`, `bash scripts/install.sh`, or `npx skills add ashbrener/wingman` — compares the installed version against the version shipped in the pack:
+The Wingman block in your `pre-push` hook carries a `# wingman-hook-version: N` stamp (currently `7`). Re-running the installer — `/wingman:review-setup`, `bash scripts/install.sh`, or `npx skills add ashbrener/wingman` — compares the installed version against the version shipped in the pack:
 
 - **older installed** → strips the old block and appends the new one (in-place upgrade)
 - **same version** → skips, leaves the hook untouched
 - **`--force` / `--reinstall`** → unconditionally replaces the block (use this when you want to force a re-stamp without bumping the version, e.g. recovering from a hand-edited hook)
 
-This means bug fixes to the hook propagate the next time you re-run setup. Any older install — no stamp (treated as v1), or v2 through v5 — is upgraded to v6 in place, leaving exactly one Wingman block and preserving your `.reviews/` data.
+This means bug fixes to the hook propagate the next time you re-run setup. Any older install — no stamp (treated as v1), or v2 through v6 — is upgraded to v7 in place, leaving exactly one Wingman block and preserving your `.reviews/` data.
+
+#### What's new in v7
+
+Codex now actually receives Wingman's prompt. Up to v6 the hook ran `codex review --base <base> --prompt-file <file>`, but codex has no `--prompt-file` option. That call failed, and the fallback ran `codex review --base <base>` with no prompt at all. Your `.wingman-exemptions.yaml` entries and the related-path audit never reached codex, yet the artifact still listed the exemption ids under `exemptions` as if they had.
+
+codex takes review instructions as a prompt (`-` reads it from stdin) but refuses `--base` together with a prompt. So v7 names the base branch inside the prompt and pipes the prompt to `codex review -`. If an older codex rejects the prompt with a usage error, the hook falls back to a plain `--base` review and says so:
+
+- `review_outcome.prompt_delivered` is `true` when the reviewer got the prompt and `false` when it fell back (`prompt_error` holds codex's error line).
+- On a fallback, `exemptions` is empty and the ids move to `exemptions_not_delivered`, with a `[PROMPT NOT DELIVERED]` notice. The artifact never claims an exemption was applied when it wasn't.
+
+v7 also parses codex's current finding format. codex 0.17x writes each finding as `- [P1] Title — /abs/path/file.py:12-14` followed by an indented body. Neither parser shape matched it, so `parsed_findings` stayed empty. Those findings now parse: the absolute path is made repo-relative, the line range is kept (`line`, `end_line`), and the body and title are captured (`category` is `null`, since codex doesn't give one; `[P0]` counts as P1). codex prints its final message twice, so duplicate findings are dropped, and the legacy `[P1]` grep counts distinct lines. Before, every finding counted twice, which pushed P2 counts past the stop-rule's limit of two.
+
+See [`specs/004-codex-prompt-and-titled-findings`](specs/004-codex-prompt-and-titled-findings/).
 
 #### What's new in v6
 
@@ -180,7 +193,9 @@ This keeps the hook simple and lets sync vs async be an act-by-act choice rather
     "state": "succeeded",                   // succeeded | failed | missing
     "reason": null,                         // e.g. "reviewer exited with status 1"
     "exit_status": 0,
-    "counted": true                         // only succeeded runs are convergence rounds
+    "counted": true,                        // only succeeded runs are convergence rounds
+    "prompt_delivered": true,               // hook v7 — did the reviewer get the Wingman prompt?
+    "prompt_error": null                    // codex's usage error when it did not
   },
   "ci_status": {                            // v3 — gh pr checks snapshot
     "state": "FAILURE",
@@ -199,7 +214,8 @@ This keeps the hook simple and lets sync vs async be an act-by-act choice rather
     "stagnation_ids": [],
     "trend": "converging"
   },
-  "exemptions": ["shim-files-flat-paths"],   // v3 — IDs from .wingman-exemptions.yaml
+  "exemptions": ["shim-files-flat-paths"],   // v3 — IDs from .wingman-exemptions.yaml, sent to the reviewer
+  "exemptions_not_delivered": [],            // v7 — IDs the reviewer never saw (prompt not delivered)
   "synthetic_findings": ["[P1] CI status: …"],
   "notices": ["[CONVERGENCE NOTICE] …"],
   "raw_review": "...full codex output...",
@@ -318,8 +334,8 @@ Every pull request runs [`.github/workflows/wingman-ci.yml`](.github/workflows/w
 | Job | What it does |
 |---|---|
 | `lint` | `shellcheck --severity=error` on `scripts/install.sh` and `assets/pre-push.sample` |
-| `syntax` | `bash -n` on both shell files; extracts the embedded Python heredoc from the hook and runs `py_compile` on it; runs `scripts/verify-parser.py` (finding parser against recorded fixtures) and `scripts/verify-convergence.py` (failed or missing reviews never count as convergence rounds) |
-| `install-smoke` | Runs the installer through its scenarios — fresh install, v1/v2/v3 → v6 upgrades, `--force` reinstall, exemption-file parsing, and `_convergence.json` ledger schema validation — asserting the hook ends up with exactly one Wingman block and the correct `# wingman-hook-version` stamp |
+| `syntax` | `bash -n` on both shell files; extracts the embedded Python heredoc from the hook and runs `py_compile` on it; runs `scripts/verify-parser.py` (finding parser against recorded fixtures) `scripts/verify-convergence.py` (failed or missing reviews never count as convergence rounds) and `scripts/verify-prompt-delivery.py` (runs the whole hook against stand-in `codex` binaries and checks what codex was actually handed) |
+| `install-smoke` | Runs the installer through its scenarios — fresh install, v1/v2/v3 → v7 upgrades, `--force` reinstall, exemption-file parsing, and `_convergence.json` ledger schema validation — asserting the hook ends up with exactly one Wingman block and the correct `# wingman-hook-version` stamp |
 
 CI runs on Linux. The installer itself is portable to macOS — PR #6 switched to a cross-platform `mktemp` invocation that works on both BSD (macOS) and GNU (Linux) coreutils, so the same `bash scripts/install.sh` flow is exercised in development on macOS and in CI on Linux.
 
