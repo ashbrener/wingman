@@ -1,8 +1,9 @@
 # Wingman
 
-**A second pair of eyes from a model that didn't write your code.** On every
-push, a different AI (codex, gemini, or claude) reviews your diff and hands you a
-findings table to act on — nothing blocks the push. Fixes you accept get written
+**A second pair of eyes from a model that didn't write your code.** When you
+push a branch with an open PR, a different AI (codex, gemini, or claude) reviews
+your diff and hands you a findings table to act on — nothing blocks the push. A
+round cap (one review per PR by default) keeps it from grinding into trivia. Fixes you accept get written
 back into your project's rules and linter config, so the same issue never comes
 back.
 
@@ -73,13 +74,40 @@ Wingman has **two things that version independently**:
 - **The plugin / skills** (Claude Code) — updated via `/plugin update wingman` when the plugin `version` is bumped. Community-marketplace installs pick this up automatically: the catalog re-pins on each release and syncs nightly.
 - **The `pre-push` hook** (installed in each repo) — updated by re-running setup. **Updating the plugin does _not_ touch an already-installed hook** — re-run `/wingman:review-setup` in the repo to upgrade it. (The `review-loop` skill also warns you when your hook is behind.)
 
-The Wingman block in your `pre-push` hook carries a `# wingman-hook-version: N` stamp (currently `7`). Re-running the installer — `/wingman:review-setup`, `bash scripts/install.sh`, or `npx skills add ashbrener/wingman` — compares the installed version against the version shipped in the pack:
+The Wingman block in your `pre-push` hook carries a `# wingman-hook-version: N` stamp (currently `8`). Re-running the installer — `/wingman:review-setup`, `bash scripts/install.sh`, or `npx skills add ashbrener/wingman` — compares the installed version against the version shipped in the pack:
 
 - **older installed** → strips the old block and appends the new one (in-place upgrade)
 - **same version** → skips, leaves the hook untouched
 - **`--force` / `--reinstall`** → unconditionally replaces the block (use this when you want to force a re-stamp without bumping the version, e.g. recovering from a hand-edited hook)
 
-This means bug fixes to the hook propagate the next time you re-run setup. Any older install — no stamp (treated as v1), or v2 through v6 — is upgraded to v7 in place, leaving exactly one Wingman block and preserving your `.reviews/` data.
+This means bug fixes to the hook propagate the next time you re-run setup. Any older install — no stamp (treated as v1), or v2 through v7 — is upgraded to v8 in place, leaving exactly one Wingman block and preserving your `.reviews/` data and your own hook lines before and after the block.
+
+Before rewriting the hook, the installer saves a copy next to it as `pre-push.bak-<timestamp>`. It finds the old block by its start and end markers, matched without regard to case. If the start marker has no end marker, the installer refuses with a message and changes nothing, rather than guessing where the block ends. (Up to v7 the installer matched the end marker case-sensitively. A hook whose block ended in `# --- end Wingman ---` had no match, so everything from the block to the end of the file was deleted, including the user's own lines after it.)
+
+#### What's new in v8
+
+A review-round cap. Up to v7 the hook reviewed every push to a non-main branch, so a PR collected round after round, and the late rounds were trivia. `WINGMAN_MODE` was documented, but the hook never read it. In v8 a push is reviewed only when all of these hold, checked in this order:
+
+1. `WINGMAN_MODE` is not `off`.
+2. Fewer than `WINGMAN_MAX_ROUNDS` counted rounds are recorded for this branch in `.reviews/_convergence.json`. Failed and missing runs don't count (v6). A review still running in the background counts as one, so two quick pushes can't both slip under the cap.
+3. The diff against the base (`git diff <base>...HEAD`) differs from the last counted round's diff and from the diff of a review still running. A rebase or an empty commit that leaves the diff the same gets no new review.
+4. The branch has an open PR that isn't a draft. This is checked in the background with `gh`, so the push is never delayed. If `gh` is missing, not logged in, offline, or the remote isn't on GitHub, the hook can't tell, so the review runs. The cap and the diff check still limit it.
+
+When a push is skipped, the hook prints one line saying why, such as `Wingman: review skipped, round cap reached (1 of 1 on this branch, advisory mode; raise WINGMAN_MAX_ROUNDS for more).` Nothing is written to `.reviews/`.
+
+| Setting | Behaviour |
+|---|---|
+| `WINGMAN_MODE=off` | Never reviews. `WINGMAN_FORCE` doesn't override it. |
+| `WINGMAN_MODE=advisory` *(default)* | Caps at 1 round per branch, unless `WINGMAN_MAX_ROUNDS` sets another number. |
+| `WINGMAN_MODE=strict` | Caps at 2 rounds per branch, unless `WINGMAN_MAX_ROUNDS` sets another number. |
+| `WINGMAN_MAX_ROUNDS=N` | Sets the cap: this env var, then a `.wingman-max-rounds` repo file, then the mode's default. `0` means never review. |
+| `WINGMAN_FORCE=1` | Reviews even with no open PR, a draft PR, or an unchanged diff. It **never** passes the cap. |
+
+The round that reaches the cap carries a `[ROUND CAP]` notice, so whoever reads it knows no further review will follow. Each artifact records the cap it ran under (`convergence.mode`, `convergence.max_rounds`). Each ledger round records its `diff_sha`. The ledger also no longer forgets a branch when you push another one. Before v8, switching branches reset the counts. Now the other branch's rounds are kept under `other_branches` and restored when you come back.
+
+The background review now turns off `set -e` and `pipefail` for itself. If a parent hook set them, the first `grep` that matched nothing used to kill the review without writing an artifact.
+
+See [`specs/005-review-round-cap`](specs/005-review-round-cap/).
 
 #### What's new in v7
 
@@ -139,11 +167,13 @@ Run `bash scripts/install.sh --help` for full installer usage details.
 
 ## Configuration
 
-The pre-push hook honors two optional environment variables. Both have sensible defaults.
+The pre-push hook honors these optional environment variables. All have sensible defaults.
 
 | Var | Default | Effect |
 |---|---|---|
-| `WINGMAN_MODE` | `advisory` | Review INTENSITY, staged by project maturity: `off` (early — pre-users, iterating: skip review entirely), `advisory` (maturing — one round per PR, fix what's cheap, record the rest), `strict` (mature — round per push where artifacts propagate to other repos or paths are destructive). Resolution: this env var → a `.wingman-mode` repo file → `advisory`. **No mode blocks a merge or a push** — what blocks is your own lint/typecheck/test gate. |
+| `WINGMAN_MODE` | `advisory` | Review INTENSITY, staged by project maturity: `off` (early — pre-users, iterating: the hook never reviews), `advisory` (maturing — one round per PR, fix what's cheap, record the rest), `strict` (mature — artifacts that propagate to other repos, destructive paths, security surfaces: up to 2 rounds per PR). Resolution: this env var → a `.wingman-mode` repo file → `advisory`. **No mode blocks a merge or a push** — what blocks is your own lint/typecheck/test gate. |
+| `WINGMAN_MAX_ROUNDS` | `1` (advisory), `2` (strict) | Counted review rounds per branch before Wingman stops reviewing it. Failed runs don't count. `0` means never review. Resolution: this env var → a `.wingman-max-rounds` repo file → the mode's default. |
+| `WINGMAN_FORCE` | _(unset)_ | `1` reviews even with no open PR, a draft PR, or a diff unchanged since the last round. It never passes the round cap and never overrides `WINGMAN_MODE=off`. |
 | `WINGMAN_REVIEWER` | `codex` | Which reviewer CLI runs: `codex`, `gemini`, or `claude`. Pick a **different model than the one that wrote the code** — that's where cross-model value comes from. Resolution: this env var → a `.wingman-reviewer` repo file → `codex`. A missing/unknown reviewer CLI writes a `reviewer_missing` record instead of blocking the push, and that push never counts as a convergence round. (Choosing `claude` in a Claude-authored repo still runs, with a note suggesting a different model.) |
 | `WINGMAN_BASE` | `main` | Git base used for the review diff. Set to a feature-branch fix-commit SHA to review only the round-N delta — much faster than re-reviewing the whole branch each round. |
 | `WINGMAN_MODEL` | _(unset)_ — the reviewer CLI's own latest | Pin a specific model for the selected reviewer (e.g. `gpt-5.5`). Leave unset for always-latest behavior; each reviewer CLI picks whichever model it supports. |
@@ -212,7 +242,9 @@ This keeps the hook simple and lets sync vs async be an act-by-act choice rather
     "stop_rule_met": true,
     "consecutive_zero_p1_rounds": 5,
     "stagnation_ids": [],
-    "trend": "converging"
+    "trend": "converging",
+    "mode": "strict",                       // hook v8 — the cap this push ran under
+    "max_rounds": 8
   },
   "exemptions": ["shim-files-flat-paths"],   // v3 — IDs from .wingman-exemptions.yaml, sent to the reviewer
   "exemptions_not_delivered": [],            // v7 — IDs the reviewer never saw (prompt not delivered)
@@ -334,8 +366,8 @@ Every pull request runs [`.github/workflows/wingman-ci.yml`](.github/workflows/w
 | Job | What it does |
 |---|---|
 | `lint` | `shellcheck --severity=error` on `scripts/install.sh` and `assets/pre-push.sample` |
-| `syntax` | `bash -n` on both shell files; extracts the embedded Python heredoc from the hook and runs `py_compile` on it; runs `scripts/verify-parser.py` (finding parser against recorded fixtures) `scripts/verify-convergence.py` (failed or missing reviews never count as convergence rounds) and `scripts/verify-prompt-delivery.py` (runs the whole hook against stand-in `codex` binaries and checks what codex was actually handed) |
-| `install-smoke` | Runs the installer through its scenarios — fresh install, v1/v2/v3 → v7 upgrades, `--force` reinstall, exemption-file parsing, and `_convergence.json` ledger schema validation — asserting the hook ends up with exactly one Wingman block and the correct `# wingman-hook-version` stamp |
+| `syntax` | `bash -n` on both shell files; extracts the embedded Python heredoc from the hook and runs `py_compile` on it; runs `scripts/verify-parser.py` (finding parser against recorded fixtures) `scripts/verify-convergence.py` (failed or missing reviews never count as convergence rounds) `scripts/verify-prompt-delivery.py` (runs the whole hook against stand-in `codex` binaries and checks what codex was actually handed) and `scripts/verify-round-cap.py` (runs the whole hook under `bash -u` and `set -euo pipefail` against stand-in `codex` and `gh`, checking the round cap, the modes, `WINGMAN_FORCE`, the PR and draft checks, the unchanged-diff check and per-branch counts) |
+| `install-smoke` | Runs the installer through its scenarios — fresh install, v1/v2/v3 → v8 upgrades, a block whose end marker is lowercase (your lines after it survive, and a backup is written), a block with no end marker (refused, file untouched), `--force` reinstall, exemption-file parsing, and `_convergence.json` ledger schema validation — asserting the hook ends up with exactly one Wingman block and the correct `# wingman-hook-version` stamp |
 
 CI runs on Linux. The installer itself is portable to macOS — PR #6 switched to a cross-platform `mktemp` invocation that works on both BSD (macOS) and GNU (Linux) coreutils, so the same `bash scripts/install.sh` flow is exercised in development on macOS and in CI on Linux.
 
