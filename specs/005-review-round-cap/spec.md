@@ -53,15 +53,24 @@ the review runs.
 ### Edge Cases
 
 - `WINGMAN_MODE=off` never reviews, even with `WINGMAN_FORCE=1`.
-- An unknown mode or a non-numeric cap prints a warning and uses the default.
-  `0` means never review.
+- An unknown mode or a non-numeric cap uses the default. The warning goes on
+  the push's one line: appended to the skip line, or alone when the review
+  goes ahead. `0` means never review.
 - Switching branches keeps each branch's count (the ledger parks other
   branches under `other_branches`).
-- Two quick pushes: the in-flight marker counts the running review. A finished
-  review deletes the marker. A marker whose process is gone is ignored.
-- Known limit: when two reviews run at once (cap 2 or more, different diffs),
-  the first to finish removes the second's marker. The count is one short
-  until the second lands.
+- Quick pushes with new diffs: every running review has its own in-flight
+  marker, and the gate counts each live one, so N overlapping reviews count
+  as N. The hook writes the marker before the review starts. The review
+  claims it with its own pid and removes only its own marker when it ends.
+  A marker whose process is gone is removed. A marker not yet claimed counts
+  as live for one minute.
+- The first push of a branch, made before its PR exists, is never reviewed
+  and uses no round.
+- Known limit: Wingman's block is appended to the user's pre-push hook. If
+  that hook ends with its own `exit` before the block, Wingman never runs.
+  This is unchanged from earlier versions.
+- Known limit: artifacts are named by the second, so two reviews started in
+  the same second would share a file name.
 - A missing base: the diff fingerprint is empty, and an empty fingerprint
   never matches.
 
@@ -74,10 +83,12 @@ the review runs.
   the branch's counted rounds plus a review still running.
 - **FR-003**: The hook MUST skip a push whose `git diff <base>...HEAD`
   fingerprint equals the last counted round's, or that of a running review.
+  The diff is computed only after the mode and cap checks pass.
 - **FR-004**: The hook MUST skip when `gh` reports no open PR or a draft, and
   review when `gh` cannot answer. The check MUST NOT delay the push.
 - **FR-005**: `WINGMAN_FORCE=1` passes FR-003 and FR-004 only.
 - **FR-006**: Every skip prints exactly one `Wingman:` line and writes nothing.
+  A config warning rides on that line.
 - **FR-007**: The hook MUST NOT block or fail a push. It MUST work under
   bash 3.2 and under a parent's `set -euo pipefail`.
 - **FR-008**: The hook version goes from 7 to 8. Schema stays 4 (additive:
@@ -103,7 +114,9 @@ that still held user lines.
 - **FR-010**: A start marker with no end marker MUST be refused, with a clear
   message, a non-zero exit and the file unchanged. The post-commit cleanup
   warns and leaves the file alone.
-- **FR-011**: The hook MUST be backed up to `pre-push.bak-<timestamp>` before
+- **FR-011**: The hook MUST be backed up to
+  `<git dir>/wingman-backups/<hook>.bak-<timestamp>` (never inside a hooks
+  directory that may be tracked) before
   any rewrite.
 
 ## Out of Scope

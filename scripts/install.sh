@@ -111,10 +111,23 @@ _print_without_wingman_block() {
     ' "$1"
 }
 
+_backup_hook() {
+    # $1: hook file. Copies it to <git dir>/wingman-backups/<name>.bak-<timestamp>
+    # before any rewrite or removal. Under .git/, never beside the hook: a
+    # hooks directory may be tracked (.husky, .githooks, core.hooksPath), and
+    # a backup there would be committed.
+    local _dir _backup
+    _dir="$(git rev-parse --git-common-dir)/wingman-backups"
+    mkdir -p "$_dir"
+    _backup="$_dir/$(basename "$1").bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$1" "$_backup"
+    echo "Backed up $1 to $_backup"
+}
+
 _strip_wingman_block() {
     # $1: file path — removes the Wingman block in place, after a backup.
     # Refuses (exit 1, file untouched) when the block has no end marker.
-    local _tmp _backup
+    local _tmp
     _tmp=$(mktemp -t wingman-hook.XXXXXX)
     if ! _print_without_wingman_block "$1" "# --- wingman: codex review" > "$_tmp"; then
         rm -f "$_tmp"
@@ -123,9 +136,7 @@ _strip_wingman_block() {
         echo "       Add the end marker after the Wingman block (or remove the block by hand), then re-run." >&2
         exit 1
     fi
-    _backup="$1.bak-$(date +%Y%m%d-%H%M%S)"
-    cp -p "$1" "$_backup"
-    echo "Backed up $1 to $_backup"
+    _backup_hook "$1"
     # Trim trailing blank lines so re-append doesn't accumulate whitespace.
     awk 'BEGIN{blank=0} { if ($0 ~ /^[[:space:]]*$/) { blank++ } else { for (i=0;i<blank;i++) print ""; blank=0; print } }' "$_tmp" > "$1"
     rm -f "$_tmp"
@@ -190,6 +201,7 @@ if [ -f "$OLD_HOOK" ] && grep -q "$MARKER" "$OLD_HOOK"; then
         echo "Warning: the Wingman block in $OLD_HOOK has no end marker; it was NOT changed."
         echo "  Remove the old Wingman block from $OLD_HOOK by hand."
     elif [ "$NON_WINGMAN_LINES" -eq 0 ]; then
+        _backup_hook "$OLD_HOOK"
         rm "$OLD_HOOK"
         # Also remove symlink if it exists
         OLD_LINK=".git/hooks/post-commit"

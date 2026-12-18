@@ -251,8 +251,9 @@ jobs:
           assert_contains .git/hooks/pre-push "make test-user-after"
           assert_contains .git/hooks/pre-push "./scripts/another-user-script.sh"
           [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block"; exit 1; }
-          ls .git/hooks/pre-push.bak-* >/dev/null 2>&1 || { echo "no backup written"; exit 1; }
-          grep -qF "make test-user-after" .git/hooks/pre-push.bak-* || { echo "backup lacks user lines"; exit 1; }
+          ls .git/wingman-backups/pre-push.bak-* >/dev/null 2>&1 || { echo "no backup written"; exit 1; }
+          grep -qF "make test-user-after" .git/wingman-backups/pre-push.bak-* || { echo "backup lacks user lines"; exit 1; }
+          if ls .git/hooks/*.bak-* >/dev/null 2>&1; then echo "backup left in the hooks directory"; exit 1; fi
           echo "::endgroup::"
 
           # --- Scenario 3d: a block with no end marker is refused, file untouched ---
@@ -272,7 +273,7 @@ jobs:
           fi
           grep -q "has no end marker" /tmp/unterminated.out || { echo "no clear message"; cat /tmp/unterminated.out; exit 1; }
           [ "$(cat .git/hooks/pre-push)" = "$_before" ] || { echo "hook changed despite refusal"; exit 1; }
-          if ls .git/hooks/pre-push.bak-* >/dev/null 2>&1; then echo "backup written on refusal"; exit 1; fi
+          if ls .git/wingman-backups/* .git/hooks/*.bak-* >/dev/null 2>&1; then echo "backup written on refusal"; exit 1; fi
           echo "::endgroup::"
 
           # --- Scenario 4: --force replaces ---

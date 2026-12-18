@@ -150,6 +150,28 @@ class Repo:
         new = [a for a in self.artifacts() if a not in before]
         return proc.returncode, [ln for ln in proc.stderr.splitlines() if ln.strip()], new
 
+    def markers(self) -> list[pathlib.Path]:
+        d = self.work / ".reviews"
+        return sorted(d.glob("_inflight-*.json")) if d.is_dir() else []
+
+    def bg_push(self, log_name: str, **extra: str) -> tuple[int, float]:
+        """Run the UNMODIFIED hook (review in the background); return (status, seconds)."""
+        t0 = time.time()
+        # Output to a file, not a pipe: the background job inherits the hook's
+        # stderr, and a pipe would make this wait for the review, as git does not.
+        with open(self.tmp / log_name, "w") as log:
+            proc = subprocess.run([self.bash, *self.flags, str(self.bg_hook)], cwd=self.work,
+                                  env=self.env(**extra), stdout=log, stderr=log)
+        return proc.returncode, time.time() - t0
+
+    def log_lines(self, log_name: str) -> list[str]:
+        return [ln for ln in (self.tmp / log_name).read_text().splitlines() if ln.strip()]
+
+    def wait_idle(self, timeout: float = 60) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.markers():
+            time.sleep(0.2)
+
     def cleanup(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -273,9 +295,40 @@ def suite(bash: str) -> bool:
     r.cleanup()
     r = Repo(bash)
     res = r.push(WINGMAN_MODE="loud")
-    ok &= check("an unknown mode is reported and treated as advisory",
+    ok &= check("an unknown mode is reported in exactly one line and treated as advisory",
                 res[0] == 0 and len(res[2]) == 1 and art(res[2][0])["convergence"]["mode"] == "advisory"
-                and any("unknown WINGMAN_MODE" in ln for ln in res[1]), res[:2])
+                and len(res[1]) == 1 and "unknown WINGMAN_MODE" in res[1][0], res[:2])
+    res = r.push(WINGMAN_MODE="loud", WINGMAN_MAX_ROUNDS="x")
+    ok &= skipped(res, "unknown mode and bad cap, at the cap", "round cap reached (1 of 1")
+    ok &= check("  ...and that one line carries both warnings",
+                len(res[1]) == 1 and "unknown WINGMAN_MODE" in res[1][0] and "not a whole number" in res[1][0], res[1])
+    r.cleanup()
+
+    print("mode off and a reached cap cost no diff")
+    r = Repo(bash)
+    real_git = shutil.which("git")
+    git_log = r.tmp / "git.log"
+    (r.bin / "git").write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{git_log}"\nexec "{real_git}" "$@"\n')
+    (r.bin / "git").chmod(0o755)
+    ok &= skipped(r.push(WINGMAN_MODE="off"), "off", "WINGMAN_MODE is off")
+    ok &= skipped(r.push(WINGMAN_MAX_ROUNDS="0"), "cap 0", "round cap reached")
+    logged = git_log.read_text() if git_log.exists() else ""
+    ok &= check("no git diff was run", " diff " not in f" {logged} " and not logged.startswith("diff"), logged)
+    ok &= reviewed(r.push(), "a review does fingerprint the diff")
+    ok &= check("  ...with --no-textconv", "--no-textconv" in git_log.read_text(), git_log.read_text())
+    r.cleanup()
+
+    print("a ledger of the wrong shape is started fresh, keeping other branches")
+    r = Repo(bash)
+    (r.work / ".reviews").mkdir(exist_ok=True)
+    (r.work / ".reviews" / "_convergence.json").write_text(json.dumps(
+        {"branch": "feat/x", "rounds": {"oops": 1}, "convergence": [],
+         "other_branches": {"feat/y": {"rounds": [{"round": 1}], "convergence": {}}}}))
+    ok &= reviewed(r.push(), "rounds not a list")
+    led = r.ledger()
+    ok &= check("ledger: one fresh round, feat/y kept",
+                [x["round"] for x in led["rounds"]] == [1]
+                and led["other_branches"]["feat/y"]["rounds"] == [{"round": 1}], led)
     r.cleanup()
 
     print("rounds are counted per branch, across branch switches")
@@ -299,19 +352,24 @@ def suite(bash: str) -> bool:
     sleeper = subprocess.Popen(["sleep", "60"])
     try:
         (r.work / ".reviews").mkdir(exist_ok=True)
-        marker = r.work / ".reviews" / "_inflight-feat-x.json"
-        marker.write_text(json.dumps({"pid": sleeper.pid, "diff_sha": r.diff_sha()}))
-        ok &= skipped(r.push(), "advisory, one running", "1 running of 1")
+        marker = r.work / ".reviews" / "_inflight-feat-x-other.json"
+        marker.write_text(json.dumps({"branch": "feat/x", "pid": sleeper.pid, "diff_sha": r.diff_sha()}))
+        # Another branch's marker never counts here.
+        (r.work / ".reviews" / "_inflight-feat-x-y.json").write_text(
+            json.dumps({"branch": "feat/x-y", "pid": sleeper.pid, "diff_sha": "z"}))
+        ok &= skipped(r.push(), "advisory, one running", "0 done + 1 running of 1")
         ok &= skipped(r.push(WINGMAN_MODE="strict"), "strict, same diff running", "same diff is still running")
         r.commit("c2")
         ok &= reviewed(r.push(WINGMAN_MODE="strict"), "strict, new diff, one running")
-        ok &= check("the finished review removed the marker", not marker.exists())
-        marker.write_text(json.dumps({"pid": sleeper.pid, "diff_sha": "x"}))
+        ok &= check("the finished review removed only its own marker",
+                    [m.name for m in r.markers()] == ["_inflight-feat-x-other.json", "_inflight-feat-x-y.json"],
+                    [m.name for m in r.markers()])
     finally:
         sleeper.kill()
         sleeper.wait()
     r.commit("c3")
-    ok &= reviewed(r.push(WINGMAN_MODE="strict"), "strict, marker of a dead process ignored")
+    ok &= reviewed(r.push(WINGMAN_MODE="strict", WINGMAN_MAX_ROUNDS="3"), "marker of a dead process ignored")
+    ok &= check("  ...and removed", not r.markers(), [m.name for m in r.markers()])
     r.cleanup()
 
     print("the local skip paths are safe under set -euo pipefail")
@@ -329,23 +387,40 @@ def suite(bash: str) -> bool:
     r.cleanup()
 
     print("unmodified hook, review in the background, under set -euo pipefail")
-    r = Repo(bash)
-    t0 = time.time()
-    # Output to a file, not a pipe: the background job inherits the hook's
-    # stderr, and a pipe would make this wait for the review, as git does not.
-    with open(r.tmp / "bg.log", "w") as log:
-        proc = subprocess.run([bash, *strict_flags, str(r.bg_hook)], cwd=r.work,
-                              env=r.env(FAKE_CODEX_SLEEP="3"), stdout=log, stderr=log)
-    took = time.time() - t0
-    marker = r.work / ".reviews" / "_inflight-feat-x.json"
-    ok &= check("push returns at once with status 0", proc.returncode == 0 and took < 1.5, (proc.returncode, took))
-    ok &= check("in-flight marker written", marker.exists())
-    ok &= skipped(r.push(), "a second push while it runs", "1 running of 1")
-    deadline = time.time() + 30
-    while time.time() < deadline and (marker.exists() or not r.artifacts()):
-        time.sleep(0.2)
-    ok &= check("background review landed and removed its marker", not marker.exists() and len(r.artifacts()) == 1)
+    r = Repo(bash, flags=strict_flags)
+    rc, took = r.bg_push("bg.log", FAKE_CODEX_SLEEP="3")
+    ok &= check("push returns at once with status 0", rc == 0 and took < 1.5, (rc, took))
+    marks = r.markers()
+    ok &= check("one in-flight marker written", len(marks) == 1, [m.name for m in marks])
+    if marks:
+        time.sleep(0.5)
+        mark = json.loads(marks[0].read_text())
+        ok &= check("  ...claimed with the review's own live pid",
+                    isinstance(mark.get("pid"), int) and mark["pid"] != os.getpid() and mark["branch"] == "feat/x", mark)
+    ok &= skipped(r.push(), "a second push while it runs", "0 done + 1 running of 1")
+    r.wait_idle()
+    ok &= check("background review landed and removed its marker", not r.markers() and len(r.artifacts()) == 1)
     r.cleanup()
+
+    print("overlapping background reviews: the cap holds")
+    for mode, cap, pushes in (("strict", 2, 4), ("advisory", 1, 3)):
+        r = Repo(bash, flags=strict_flags)
+        lines = []
+        for i in range(pushes):
+            if i:
+                r.commit(f"overlap {i}")
+                time.sleep(1.05)  # artifacts are named by the second
+            rc, _took = r.bg_push(f"o{i}.log", WINGMAN_MODE=mode, FAKE_CODEX_SLEEP="6")
+            lines.append(r.log_lines(f"o{i}.log"))
+        caps = sum(1 for ls in lines if len(ls) == 1 and f"running of {cap}," in ls[0])
+        ok &= check(f"{mode}: {pushes} quick pushes, each a new diff, {pushes - cap} hit the cap at once",
+                    caps == pushes - cap, lines)
+        r.wait_idle()
+        time.sleep(0.5)
+        ok &= check(f"{mode}: exactly {cap} review(s) ran, no marker left",
+                    len(r.artifacts()) == cap and not r.markers(),
+                    ([a.name for a in r.artifacts()], [m.name for m in r.markers()]))
+        r.cleanup()
     return ok
 
 

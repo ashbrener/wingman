@@ -19,12 +19,21 @@
   branch was pushed, which would also reset the cap. The writer now parks the
   other branch's ledger under `other_branches` and restores it on return. The
   top level is unchanged.
-- **D5 — In-flight marker.** `.reviews/_inflight-<branch>.json` holds
-  `{pid, diff_sha}` of the running review. It ends in `.json` and starts with
-  `_`, like `_convergence.json`, so the installed gitignore covers it and
-  `migrate-reviews.py` skips it. The job's RETURN trap removes it. A marker
-  whose pid is dead is ignored.
-- **D6 — Diff fingerprint.** `git diff --no-ext-diff --no-color
+- **D5 — One in-flight marker per review.** `.reviews/_inflight-<branch>-<ts>-<pid>-<random>.json`
+  holds `{branch, pid, diff_sha, created}`. The hook writes it before
+  backgrounding the review, with `pid: null`, so the very next push counts
+  it. The review's first act is to claim it with its own pid. bash 3.2 has no
+  `BASHPID`, so the writer records its parent pid, which is the review's
+  shell. The review's RETURN trap removes only its own marker, so nothing
+  written after the review can outlive it. The gate counts this branch's
+  live markers: pid alive, or unclaimed and under a minute old. It deletes
+  dead markers of any branch. The name ends in `.json` and starts with `_`,
+  so the installed gitignore covers it and `migrate-reviews.py` skips it.
+  (The first version had one marker per branch, overwritten by each review,
+  so at most one running review counted: 4 quick pushes in strict mode got
+  4 reviews.)
+- **D6 — Diff fingerprint.** Computed only after the mode and cap checks pass,
+  so `off` and a reached cap cost no diff. `git diff --no-ext-diff --no-textconv --no-color
   <base>...HEAD | git hash-object --stdin`: no new dependency, and the same on
   BSD and GNU. Left empty when the base cannot be resolved.
 - **D7 — The background job turns off errexit and pipefail for itself.** Found
@@ -32,7 +41,11 @@
   metadata `grep` with no match killed the review before it wrote anything.
 - **D8 — Installer markers.** `awk` with `tolower`/`index` replaces the sed
   range: it is case-insensitive and exits 1 on an unterminated block. It writes
-  a backup before any rewrite.
+  a backup before any rewrite, under `<git dir>/wingman-backups/`, because the
+  hooks directory may be tracked.
+- **D9 — A ledger of the wrong shape is corrupt.** Valid JSON whose `rounds`
+  is not a list of objects starts the branch fresh. Other branches' ledgers
+  are kept.
 
 ## Files
 

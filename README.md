@@ -82,18 +82,20 @@ The Wingman block in your `pre-push` hook carries a `# wingman-hook-version: N` 
 
 This means bug fixes to the hook propagate the next time you re-run setup. Any older install — no stamp (treated as v1), or v2 through v7 — is upgraded to v8 in place, leaving exactly one Wingman block and preserving your `.reviews/` data and your own hook lines before and after the block.
 
-Before rewriting the hook, the installer saves a copy next to it as `pre-push.bak-<timestamp>`. It finds the old block by its start and end markers, matched without regard to case. If the start marker has no end marker, the installer refuses with a message and changes nothing, rather than guessing where the block ends. (Up to v7 the installer matched the end marker case-sensitively. A hook whose block ended in `# --- end Wingman ---` had no match, so everything from the block to the end of the file was deleted, including the user's own lines after it.)
+Before rewriting or removing a hook, the installer saves a copy as `.git/wingman-backups/<hook>.bak-<timestamp>`. Backups go under `.git/`, not beside the hook, because a hooks directory such as `.husky`, `.githooks` or a `core.hooksPath` folder may be committed. It finds the old block by its start and end markers, matched without regard to case. If the start marker has no end marker, the installer refuses with a message and changes nothing, rather than guessing where the block ends. (Up to v7 the installer matched the end marker case-sensitively. A hook whose block ended in `# --- end Wingman ---` had no match, so everything from the block to the end of the file was deleted, including the user's own lines after it.)
 
 #### What's new in v8
 
 A review-round cap. Up to v7 the hook reviewed every push to a non-main branch, so a PR collected round after round, and the late rounds were trivia. `WINGMAN_MODE` was documented, but the hook never read it. In v8 a push is reviewed only when all of these hold, checked in this order:
 
 1. `WINGMAN_MODE` is not `off`.
-2. Fewer than `WINGMAN_MAX_ROUNDS` counted rounds are recorded for this branch in `.reviews/_convergence.json`. Failed and missing runs don't count (v6). A review still running in the background counts as one, so two quick pushes can't both slip under the cap.
-3. The diff against the base (`git diff <base>...HEAD`) differs from the last counted round's diff and from the diff of a review still running. A rebase or an empty commit that leaves the diff the same gets no new review.
+2. Fewer than `WINGMAN_MAX_ROUNDS` counted rounds are recorded for this branch in `.reviews/_convergence.json`. Failed and missing runs don't count (v6). Every review still running in the background counts too: each one has its own marker, `.reviews/_inflight-*.json`, so quick pushes can't slip under the cap while earlier reviews are still running.
+3. The diff against the base (`git diff <base>...HEAD`, computed only once checks 1 and 2 pass) differs from the last counted round's diff and from the diff of a review still running. A rebase or an empty commit that leaves the diff the same gets no new review.
 4. The branch has an open PR that isn't a draft. This is checked in the background with `gh`, so the push is never delayed. If `gh` is missing, not logged in, offline, or the remote isn't on GitHub, the hook can't tell, so the review runs. The cap and the diff check still limit it.
 
-When a push is skipped, the hook prints one line saying why, such as `Wingman: review skipped, round cap reached (1 of 1 on this branch, advisory mode; raise WINGMAN_MAX_ROUNDS for more).` Nothing is written to `.reviews/`.
+The first push of a new branch is usually made before its PR exists, so it is never reviewed, and it uses up no round. The first review comes on the first push after the PR is opened (or marked ready). To get a review without a PR, push with `WINGMAN_FORCE=1`.
+
+When a push is skipped, the hook prints one line saying why, such as `Wingman: review skipped, round cap reached (1 of 1 on this branch, advisory mode; raise WINGMAN_MAX_ROUNDS for more).` A warning about a bad setting is added to that same line. Nothing is written to `.reviews/`.
 
 | Setting | Behaviour |
 |---|---|

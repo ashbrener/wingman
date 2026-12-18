@@ -15,7 +15,10 @@
 | `rounds[].diff_sha` | NEW. `git hash-object` of `git diff <base>...HEAD`, or `null`. |
 | `other_branches` | NEW. `{branch: {rounds, convergence, uncounted_runs}}` for branches pushed earlier. The top level is still the current branch's ledger. |
 
-## `_inflight-<branch>.json` (new, transient)
+## `_inflight-<branch>-<ts>-<pid>-<random>.json` (new, transient, one per running review)
 
-`{"pid": <background job pid>, "diff_sha": "<fingerprint>"}`. Written when a
-review starts and removed when it ends. Ignored when the pid is not alive.
+`{"branch": "<branch>", "pid": <review's pid, or null until claimed>,
+"diff_sha": "<fingerprint>", "created": <epoch seconds>}`. Written by the
+hook before the review starts, claimed by the review with its pid, removed by
+that review when it ends. Live when the pid is alive, or when unclaimed and
+under a minute old. Dead markers are deleted by the next push.
