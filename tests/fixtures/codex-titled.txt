@@ -1,0 +1,61 @@
+OpenAI Codex v0.172.0
+--------
+workdir: /home/dev/project
+model: gpt-6.3-astra
+provider: openai
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: high
+reasoning summaries: none
+session id: 00000000-0000-0000-0000-000000000000
+--------
+user
+changes against 'main'
+exec
+/bin/zsh -lc 'git diff --stat main...HEAD' in /home/dev/project
+ succeeded in 0ms:
+ 4 files changed, 120 insertions(+)
+
+codex
+The Wingman integration depends on an untracked local hook that fresh clones cannot reproduce from the supplied setup instructions. The review workflow also risks processing unrelated changes, silently missing failed reviews, and duplicating hook execution.
+
+Full review comments:
+
+- [P1] Provide a reproducible Wingman hook installation path — /home/dev/project/.agents/skills/review-setup/SKILL.md:41-47
+  A fresh clone receives the skills and configuration but no executable review hook. The existing `.git/hooks/pre-push` is local to this checkout, and neither `assets/pre-push.sample` nor `scripts/install.sh` is included in the installed skills. Consequently, contributors following the repository setup instructions will push without triggering reviews, contrary to [AGENTS.md:14](AGENTS.md#L14). Provide a reproducible bootstrap step that obtains the pinned hook and installs it into Git's active hooks directory.
+
+- [P2] Scope review processing to the current push — /home/dev/project/.agents/skills/review-loop/SKILL.md:102-105
+  The skill selects uncategorized artifacts across the entire checkout without checking their branch or revision. If a developer switches branches with an outstanding review, `/review-loop` can present and apply fixes from the previous branch instead of reviewing the current changes. Filter artifacts by branch and pushed revision, and verify the checkout still matches before applying fixes so the per-push review required by [AGENTS.md:14](AGENTS.md#L14) covers the intended changes.
+
+- [P2] Surface failed and delayed reviews during automatic follow-up — /home/dev/project/.agents/skills/review-loop/SKILL.md:25-29
+  The scheduled follow-up only enters Step 1 when it finds `needs_categorization`. A missing reviewer or authentication failure produces `reviewer_missing` or `review_failed`, so the failure-reporting instructions at lines 91–99 are never reached. A review taking longer than the single scheduled delay is also silently missed. Check the matching run's complete status and retry pending runs with a bounded timeout, without blocking the push.
+
+- [P2] Make manual hook installation idempotent — /home/dev/project/.agents/skills/review-setup/SKILL.md:43-50
+  The documented `cat ... >>` command unconditionally appends the hook. A marker comment alone cannot prevent duplication, so rerunning setup or upgrading an existing installation starts multiple background reviews per push, potentially overwriting the same timestamped artifact and concurrently updating the convergence ledger. Check for the marker and replace the existing block in place before appending a new one.
+
+- [P2] Preserve compatibility with existing non-Bash hooks — /home/dev/project/.agents/skills/review-setup/SKILL.md:39-41
+  Appending the Wingman block directly to an existing `#!/bin/sh` hook can break pushes on systems where `sh` is Dash. The installed v6 block uses Bash-specific substitutions and conditionals, which that interpreter cannot execute. Invoke the Wingman block through a separate Bash script or verify interpreter compatibility before modifying an existing hook, preserving the non-blocking requirement in [AGENTS.md:14](AGENTS.md#L14).
+
+- [P2] Sanitize branch names in manually saved review artifacts — /home/dev/project/.agents/skills/review-loop/SKILL.md:107-107
+  Using the literal branch name in the fallback filename creates nested paths for branches such as the current `chore/wingman`. Saving can fail because the parent directory does not exist, and if it is created, `.reviews/*.json` neither ignores nor discovers the nested artifact. Normalize branch separators as the installed hook does so raw review output remains local and discoverable.
+The Wingman integration depends on an untracked local hook that fresh clones cannot reproduce from the supplied setup instructions. The review workflow also risks processing unrelated changes, silently missing failed reviews, and duplicating hook execution.
+
+Full review comments:
+
+- [P1] Provide a reproducible Wingman hook installation path — /home/dev/project/.agents/skills/review-setup/SKILL.md:41-47
+  A fresh clone receives the skills and configuration but no executable review hook. The existing `.git/hooks/pre-push` is local to this checkout, and neither `assets/pre-push.sample` nor `scripts/install.sh` is included in the installed skills. Consequently, contributors following the repository setup instructions will push without triggering reviews, contrary to [AGENTS.md:14](AGENTS.md#L14). Provide a reproducible bootstrap step that obtains the pinned hook and installs it into Git's active hooks directory.
+
+- [P2] Scope review processing to the current push — /home/dev/project/.agents/skills/review-loop/SKILL.md:102-105
+  The skill selects uncategorized artifacts across the entire checkout without checking their branch or revision. If a developer switches branches with an outstanding review, `/review-loop` can present and apply fixes from the previous branch instead of reviewing the current changes. Filter artifacts by branch and pushed revision, and verify the checkout still matches before applying fixes so the per-push review required by [AGENTS.md:14](AGENTS.md#L14) covers the intended changes.
+
+- [P2] Surface failed and delayed reviews during automatic follow-up — /home/dev/project/.agents/skills/review-loop/SKILL.md:25-29
+  The scheduled follow-up only enters Step 1 when it finds `needs_categorization`. A missing reviewer or authentication failure produces `reviewer_missing` or `review_failed`, so the failure-reporting instructions at lines 91–99 are never reached. A review taking longer than the single scheduled delay is also silently missed. Check the matching run's complete status and retry pending runs with a bounded timeout, without blocking the push.
+
+- [P2] Make manual hook installation idempotent — /home/dev/project/.agents/skills/review-setup/SKILL.md:43-50
+  The documented `cat ... >>` command unconditionally appends the hook. A marker comment alone cannot prevent duplication, so rerunning setup or upgrading an existing installation starts multiple background reviews per push, potentially overwriting the same timestamped artifact and concurrently updating the convergence ledger. Check for the marker and replace the existing block in place before appending a new one.
+
+- [P2] Preserve compatibility with existing non-Bash hooks — /home/dev/project/.agents/skills/review-setup/SKILL.md:39-41
+  Appending the Wingman block directly to an existing `#!/bin/sh` hook can break pushes on systems where `sh` is Dash. The installed v6 block uses Bash-specific substitutions and conditionals, which that interpreter cannot execute. Invoke the Wingman block through a separate Bash script or verify interpreter compatibility before modifying an existing hook, preserving the non-blocking requirement in [AGENTS.md:14](AGENTS.md#L14).
+
+- [P2] Sanitize branch names in manually saved review artifacts — /home/dev/project/.agents/skills/review-loop/SKILL.md:107-107
+  Using the literal branch name in the fallback filename creates nested paths for branches such as the current `chore/wingman`. Saving can fail because the parent directory does not exist, and if it is created, `.reviews/*.json` neither ignores nor discovers the nested artifact. Normalize branch separators as the installed hook does so raw review output remains local and discoverable.
