@@ -1,7 +1,9 @@
 # --- Wingman: Codex review (non-blocking) ---
-# wingman-hook-version: 7
+# wingman-hook-version: 8
 # Runs codex review in background after push on feature branches.
 # Push proceeds immediately — findings saved to .reviews/ for /review-loop.
+# Reviews a branch a capped number of times (v8): see WINGMAN_MODE and
+# WINGMAN_MAX_ROUNDS below. A skipped push prints one "Wingman:" line.
 #
 # When you want a sync review on a material change, run manually pre-push:
 #     codex review --base <ref>     # or --base HEAD~1 for delta
@@ -15,6 +17,15 @@
 #   WINGMAN_MODEL        pin a model for the selected reviewer (default: the
 #                        reviewer CLI's own latest model)
 #   WINGMAN_EXEMPTIONS   path to a YAML exemption file     (default: <repo>/.wingman-exemptions.yaml)
+#   WINGMAN_MODE         review intensity: off | advisory | strict (default: advisory)
+#                        resolution: env var > .wingman-mode file > advisory
+#                        off never reviews; advisory caps at 1 round, strict at 2
+#   WINGMAN_MAX_ROUNDS   counted review rounds per branch before Wingman stops
+#                        (default: 1 in advisory, 2 in strict; 0 = never review)
+#                        resolution: env var > .wingman-max-rounds file > mode default
+#   WINGMAN_FORCE        1 = review even with no open PR, a draft PR, or a diff
+#                        unchanged since the last round. It never passes the
+#                        round cap and never overrides WINGMAN_MODE=off.
 #
 # Output JSON shape: wingman_schema_version "4" — see scripts/migrate-reviews.py
 # in the wingman repo to upgrade older review files. v3 adds:
@@ -31,7 +42,26 @@
 #   - parsed_findings entries in codex's titled shape carry title, body and
 #     end_line, with category null
 #
+# hook v8 adds (schema unchanged, additive):
+#   - ledger rounds carry "diff_sha"; ledger "other_branches" keeps each
+#     branch's rounds when another branch is pushed
+#   - convergence.mode / convergence.max_rounds; a "[ROUND CAP]" notice on
+#     the last round the cap allows
+#
 # History:
+#   v8 (schema 4) — a review-round cap. Up to v7 every push to a non-main
+#        branch was reviewed, so a PR collected round after round, the late
+#        ones trivia; and WINGMAN_MODE, documented since #18, was never read
+#        by the hook. Now a push is reviewed only when (in order): the mode is
+#        not off; fewer than WINGMAN_MAX_ROUNDS counted rounds are recorded
+#        for the branch (failed runs never count, per v6), each review still
+#        running counting as one; the diff against the base differs from the
+#        last counted round's (and from a running review's); and, when gh can
+#        tell, the branch has an open PR that is not a draft. gh missing or
+#        failing means "cannot tell", so the review runs. WINGMAN_FORCE=1
+#        passes the PR, draft and unchanged-diff checks, never the cap. The
+#        ledger no longer forgets a branch when another is pushed.
+#        See specs/005-review-round-cap.
 #   v7 (schema 4) — codex actually gets the prompt, and its findings parse.
 #        v6 ran `codex review --base B --prompt-file F`; codex has no
 #        --prompt-file, so it failed and the fallback reviewed with NO prompt:
@@ -96,6 +126,11 @@ WINGMAN_REVIEW_FILE="${WINGMAN_REVIEW_DIR}/${WINGMAN_TIMESTAMP}-${WINGMAN_BRANCH
 WINGMAN_BASE="${WINGMAN_BASE:-main}"
 WINGMAN_EXEMPTIONS_FILE="${WINGMAN_EXEMPTIONS:-.wingman-exemptions.yaml}"
 WINGMAN_CONVERGENCE_FILE="${WINGMAN_REVIEW_DIR}/_convergence.json"
+# One marker per review still running in the background (v8), so pushes made
+# before earlier reviews land cannot slip past the round cap: the gate counts
+# every live marker of this branch. Each review removes only its own. Ends in
+# .json so the installed ".reviews/*.json" gitignore line covers it.
+WINGMAN_INFLIGHT_FILE="${WINGMAN_REVIEW_DIR}/_inflight-${WINGMAN_BRANCH//\//-}-${WINGMAN_TIMESTAMP}-$$-${RANDOM}.json"
 
 # Reviewer resolution: env var > .wingman-reviewer repo file > codex (D7).
 # The file is READ, never sourced (no code execution at push time).
@@ -106,12 +141,207 @@ WINGMAN_REVIEWER="${WINGMAN_REVIEWER:-codex}"
 
 # Skip main/develop/master branches
 if [[ "$WINGMAN_BRANCH" != "main" && "$WINGMAN_BRANCH" != "master" && "$WINGMAN_BRANCH" != "develop" ]]; then
-    mkdir -p "$WINGMAN_REVIEW_DIR"
+    mkdir -p "$WINGMAN_REVIEW_DIR" 2>/dev/null || true
+
+    # Every line Wingman prints at push time goes through here (stderr, one
+    # line, "Wingman:" prefix), so a push without a review is never silent.
+    _wingman_say() {
+        echo "Wingman: $*" >&2
+    }
+    # A config warning rides on the one line this push prints (FR-006):
+    # appended to a skip line, or printed alone when the review goes ahead.
+    _wingman_note=""
+    _wingman_skip() {
+        _wingman_say "review skipped, $*${_wingman_note:+ (${_wingman_note})}"
+    }
+
+    # --- v8: mode, round cap, force --------------------------------------
+    # Repo files are READ, never sourced. Everything below is safe under
+    # bash 3.2 and `set -euo pipefail` in a parent hook: no ${var,,}, no
+    # assoc arrays, and every command that may fail is guarded, because a
+    # failure here must never fail the push.
+    if [ -z "${WINGMAN_MODE:-}" ] && [ -f .wingman-mode ]; then
+        WINGMAN_MODE=$(tr -d '[:space:]' < .wingman-mode 2>/dev/null) || WINGMAN_MODE=""
+    fi
+    WINGMAN_MODE=$(printf '%s' "${WINGMAN_MODE:-advisory}" | tr '[:upper:]' '[:lower:]') || WINGMAN_MODE=""
+    case "$WINGMAN_MODE" in
+        off|advisory|strict) ;;
+        *)
+            _wingman_note="unknown WINGMAN_MODE '${WINGMAN_MODE}', using advisory"
+            WINGMAN_MODE="advisory"
+            ;;
+    esac
+    if [ -z "${WINGMAN_MAX_ROUNDS:-}" ] && [ -f .wingman-max-rounds ]; then
+        WINGMAN_MAX_ROUNDS=$(tr -d '[:space:]' < .wingman-max-rounds 2>/dev/null) || WINGMAN_MAX_ROUNDS=""
+    fi
+    WINGMAN_MAX_ROUNDS="${WINGMAN_MAX_ROUNDS:-}"
+    case "$WINGMAN_MAX_ROUNDS" in
+        "") ;;
+        *[!0-9]*)
+            _wingman_note="${_wingman_note:+${_wingman_note}; }WINGMAN_MAX_ROUNDS '${WINGMAN_MAX_ROUNDS}' is not a whole number, using the ${WINGMAN_MODE} default"
+            WINGMAN_MAX_ROUNDS=""
+            ;;
+        *) WINGMAN_MAX_ROUNDS=$((10#$WINGMAN_MAX_ROUNDS)) ;;
+    esac
+    if [ -z "$WINGMAN_MAX_ROUNDS" ]; then
+        if [ "$WINGMAN_MODE" = "strict" ]; then
+            WINGMAN_MAX_ROUNDS=2
+        else
+            WINGMAN_MAX_ROUNDS=1
+        fi
+    fi
+    case "${WINGMAN_FORCE:-}" in
+        1|true|TRUE|yes|YES) _wingman_force=1 ;;
+        *) _wingman_force="" ;;
+    esac
+
+    # Fingerprint of what a review would read: the diff against the base.
+    # Computed by the gate only once mode and cap allow a review, so `off` or
+    # a reached cap costs no diff. Empty when the base cannot be resolved, and
+    # an empty fingerprint never matches, so an unknown diff is never
+    # mistaken for an unchanged one.
+    _wingman_diff_sha=""
+    _wingman_fingerprint() {
+        if git rev-parse --verify -q "${WINGMAN_BASE}^{commit}" >/dev/null 2>&1; then
+            _wingman_diff_sha=$(git diff --no-ext-diff --no-textconv --no-color "$WINGMAN_BASE"...HEAD 2>/dev/null \
+                | git hash-object --stdin 2>/dev/null) || _wingman_diff_sha=""
+        fi
+    }
+
+    # Local checks, decided before the push returns: mode, round cap, and an
+    # unchanged diff. Returns 0 to review, 1 to skip (after printing exactly
+    # one line). The PR and draft checks need the network, so they run in the
+    # background at the start of _wingman_run and never delay the push.
+    _wingman_gate() {
+        local _state _rounds _last_round _last_sha _inflight _inflight_shas _used
+        if [ "$WINGMAN_MODE" = "off" ]; then
+            _wingman_skip "WINGMAN_MODE is off."
+            return 1
+        fi
+        # "<counted rounds> <last round> <its diff sha|-> <running count> <their diff shas, comma-joined|->"
+        # Rounds are this branch's only: the top-level ledger when it is this
+        # branch's, else its entry under other_branches. Failed and missing
+        # runs live under uncounted_runs and are never counted (v6). Running
+        # reviews are this branch's live in-flight markers, one per review.
+        _state=$(WINGMAN_CONVERGENCE_FILE="$WINGMAN_CONVERGENCE_FILE" \
+            WINGMAN_REVIEW_DIR="$WINGMAN_REVIEW_DIR" \
+            WINGMAN_BRANCH="$WINGMAN_BRANCH" python3 - 2>/dev/null <<'WINGMAN_GATE_EOF'
+import glob, json, os, time
+branch = os.environ["WINGMAN_BRANCH"]
+rounds = []
+try:
+    with open(os.environ["WINGMAN_CONVERGENCE_FILE"], "r", encoding="utf-8") as f:
+        led = json.load(f)
+    if isinstance(led, dict):
+        if led.get("branch") == branch:
+            rounds = led.get("rounds")
+        else:
+            parked = (led.get("other_branches") or {}).get(branch)
+            rounds = parked.get("rounds") if isinstance(parked, dict) else []
+except Exception:
+    rounds = []
+rounds = [r for r in (rounds if isinstance(rounds, list) else []) if isinstance(r, dict)]
+last = rounds[-1] if rounds else {}
+# A marker is written by the hook just before the review starts, with no pid
+# yet; the review fills in its own pid first thing. Live: its pid is alive,
+# or it has no pid and is under a minute old. Dead markers (of any branch)
+# are removed; only this branch's live ones count.
+running, shas = 0, []
+for path in glob.glob(os.path.join(os.environ["WINGMAN_REVIEW_DIR"], "_inflight-*.json")):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            mark = json.load(f)
+        if not isinstance(mark, dict):
+            continue
+        pid = mark.get("pid")
+        if pid is None:
+            alive = time.time() - float(mark.get("created") or 0) < 60
+        else:
+            try:
+                os.kill(int(pid), 0)
+                alive = True
+            except PermissionError:
+                alive = True
+            except (OSError, ValueError):
+                alive = False
+        if not alive:
+            os.remove(path)
+            continue
+        if mark.get("branch") != branch:
+            continue
+        running += 1
+        shas.append(str(mark.get("diff_sha") or "-"))
+    except Exception:
+        continue
+print(len(rounds), last.get("round") or len(rounds), last.get("diff_sha") or "-", running,
+      ",".join(shas) or "-")
+WINGMAN_GATE_EOF
+        ) || _state=""
+        read -r _rounds _last_round _last_sha _inflight _inflight_shas <<< "$_state" || true
+        case "${_rounds:-}" in ""|*[!0-9]*) _rounds=0 ;; esac
+        case "${_inflight:-}" in ""|*[!0-9]*) _inflight=0 ;; esac
+        _last_round="${_last_round:-0}"
+        _last_sha="${_last_sha:--}"
+        _inflight_shas="${_inflight_shas:--}"
+        _used=$((_rounds + _inflight))
+        if [ "$_used" -ge "$WINGMAN_MAX_ROUNDS" ]; then
+            if [ "$_inflight" -gt 0 ]; then
+                _wingman_skip "round cap reached (${_rounds} done + ${_inflight} running of ${WINGMAN_MAX_ROUNDS}, ${WINGMAN_MODE} mode; raise WINGMAN_MAX_ROUNDS for more)."
+            else
+                _wingman_skip "round cap reached (${_rounds} of ${WINGMAN_MAX_ROUNDS} on this branch, ${WINGMAN_MODE} mode; raise WINGMAN_MAX_ROUNDS for more)."
+            fi
+            return 1
+        fi
+        _wingman_fingerprint
+        if [ -z "$_wingman_force" ] && [ -n "$_wingman_diff_sha" ]; then
+            case ",${_inflight_shas}," in
+                *",${_wingman_diff_sha},"*)
+                    _wingman_skip "a review of this same diff is still running (WINGMAN_FORCE=1 to review anyway)."
+                    return 1
+                    ;;
+            esac
+            if [ "$_last_sha" = "$_wingman_diff_sha" ]; then
+                _wingman_skip "diff against ${WINGMAN_BASE} unchanged since round ${_last_round} (WINGMAN_FORCE=1 to review anyway)."
+                return 1
+            fi
+        fi
+        return 0
+    }
+
+    # The in-flight marker is written BEFORE the review starts, so the next
+    # push counts it even if it comes at once; the review fills in its own
+    # pid first thing and removes the marker when it ends, so nothing written
+    # after the review can outlive it.
+    _wingman_mark_start() {
+        WINGMAN_INFLIGHT_FILE="$WINGMAN_INFLIGHT_FILE" WINGMAN_BRANCH="$WINGMAN_BRANCH" \
+            WINGMAN_DIFF_SHA="$_wingman_diff_sha" python3 -c '
+import json, os, sys, time
+pid = os.getppid() if sys.argv[1:] == ["self"] else None
+path = os.environ["WINGMAN_INFLIGHT_FILE"]
+if pid is not None and not os.path.exists(path):
+    sys.exit(0)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"branch": os.environ["WINGMAN_BRANCH"], "pid": pid,
+               "diff_sha": os.environ.get("WINGMAN_DIFF_SHA") or None,
+               "created": time.time()}, f)
+os.replace(tmp, path)
+' "$@" >/dev/null 2>&1 || true
+    }
 
     _wingman_run() {
         local _start _end _wall _review_file _exemptions_text _prompt_file _full_prompt_file
         local _ci_status_file _ci_summary_file _pr_number _reviewer_exit _ci_raw _ci_rc
-        local _prompt_delivered _prompt_error _codex_args
+        local _prompt_delivered _prompt_error _codex_args _pr_json _pr_state _wingman_pr
+        # This runs in its own background subshell (v8): a parent hook's
+        # `set -e` / `pipefail` would otherwise kill the review at the first
+        # grep that finds nothing (e.g. no "model:" line), losing the artifact
+        # silently. Only this subshell's options change.
+        set +e
+        set +o pipefail 2>/dev/null || true
+        # Claim this review's marker with its own pid. bash 3.2 has no
+        # BASHPID, so the marker writer records its parent: this shell.
+        _wingman_mark_start self
         # The reviewer's exit status (v6). Empty when the CLI never ran
         # (missing/unknown reviewer). It is the primary signal that a review
         # FAILED — a failed run must never be counted as a convergence round.
@@ -129,7 +359,50 @@ if [[ "$WINGMAN_BRANCH" != "main" && "$WINGMAN_BRANCH" != "master" && "$WINGMAN_
         _ci_summary_file=$(mktemp -t wingman-cisum.XXXXXX)
         # Clean up the temp files on any exit path from this function.
         # shellcheck disable=SC2064
-        trap "rm -f '$_review_file' '$_prompt_file' '$_full_prompt_file' '$_ci_status_file' '$_ci_summary_file'" RETURN
+        # The in-flight marker goes too: this review is over either way.
+        trap "rm -f '$_review_file' '$_prompt_file' '$_full_prompt_file' '$_ci_status_file' '$_ci_summary_file' '$WINGMAN_INFLIGHT_FILE'" RETURN
+
+        # --- v8: PR gate (network, so here in the background) -------------
+        # Review only a branch with an open PR that is not a draft. gh
+        # answering "no open PR" or "draft" skips (one line), unless
+        # WINGMAN_FORCE=1. gh missing, not logged in, offline or not a GitHub
+        # remote means we cannot tell, so the review runs: the cap and the
+        # unchanged-diff check still bound it. The PR number found here is
+        # reused by the CI-awareness block below.
+        _wingman_pr=""
+        if command -v gh >/dev/null 2>&1; then
+            _pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$WINGMAN_BRANCH" --state open --json number,isDraft 2>/dev/null) || _pr_json=""
+            _pr_state=$(printf '%s' "$_pr_json" | python3 -c 'import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, list):
+    raise SystemExit(1)
+if not d:
+    print("none")
+else:
+    print(int(d[0]["number"]), "draft" if d[0].get("isDraft") else "ready")' 2>/dev/null) || _pr_state=""
+            case "$_pr_state" in
+                none)
+                    if [ -z "$_wingman_force" ]; then
+                        _wingman_skip "no open PR for ${WINGMAN_BRANCH} (open one, or WINGMAN_FORCE=1 to review anyway)."
+                        return 0
+                    fi
+                    ;;
+                *" draft")
+                    if [ -z "$_wingman_force" ]; then
+                        _wingman_skip "PR #${_pr_state%% *} is a draft (mark it ready, or WINGMAN_FORCE=1 to review anyway)."
+                        return 0
+                    fi
+                    _wingman_pr="${_pr_state%% *}"
+                    ;;
+                *" ready")
+                    _wingman_pr="${_pr_state%% *}"
+                    ;;
+            esac
+        fi
+        # The review goes ahead: a config warning is this push's one line.
+        if [ -n "$_wingman_note" ]; then
+            _wingman_say "$_wingman_note."
+        fi
 
         # --- v3 Feature 1: Read exemption file (if present) ---------------
         # Pass exemptions to codex via the prompt so the reviewer knows which
@@ -319,9 +592,12 @@ WINGMAN_EXEMPT_EOF
         # locally green but CI red.
         echo '{"state":"NONE","checks":[]}' > "$_ci_status_file"
         : > "$_ci_summary_file"
-        _pr_number=""
+        _pr_number="${_wingman_pr:-}"
         if command -v gh >/dev/null 2>&1; then
-            _pr_number=$(gh pr list --head "$WINGMAN_BRANCH" --json number --jq '.[0].number' 2>/dev/null || true)
+            # v8: the PR gate above already found the PR; ask only if not.
+            if [ -z "$_pr_number" ]; then
+                _pr_number=$(gh pr list --head "$WINGMAN_BRANCH" --json number --jq '.[0].number' 2>/dev/null || true)
+            fi
             if [ -n "$_pr_number" ]; then
                 # Output and exit status are captured SEPARATELY (v6): gh pr
                 # checks prints valid JSON but exits 1 when any check FAILS (8
@@ -387,6 +663,9 @@ WINGMAN_EXEMPT_EOF
         WINGMAN_REVIEW_FILE="$WINGMAN_REVIEW_FILE" \
         WINGMAN_EXEMPTIONS_FILE="$WINGMAN_EXEMPTIONS_FILE" \
         WINGMAN_CONVERGENCE_FILE="$WINGMAN_CONVERGENCE_FILE" \
+        WINGMAN_DIFF_SHA="$_wingman_diff_sha" \
+        WINGMAN_MODE="$WINGMAN_MODE" \
+        WINGMAN_MAX_ROUNDS="$WINGMAN_MAX_ROUNDS" \
         python3 - <<'WINGMAN_PYEOF'
 import json, os, re, datetime
 
@@ -747,19 +1026,58 @@ review_state, review_reason = _classify_review(
 review_counted = review_state == "succeeded"
 
 ledger_path = os.environ["WINGMAN_CONVERGENCE_FILE"]
-ledger = {"branch": os.environ["WINGMAN_BRANCH"], "rounds": [], "convergence": {}}
+_branch = os.environ["WINGMAN_BRANCH"]
+ledger = {"branch": _branch, "rounds": [], "convergence": {}}
 if os.path.isfile(ledger_path):
     try:
         with open(ledger_path, "r", encoding="utf-8") as _lf:
             existing = json.load(_lf)
         if isinstance(existing, dict):
-            # If the branch changed, start a fresh ledger so we don't conflate.
-            if existing.get("branch") == os.environ["WINGMAN_BRANCH"]:
+            if existing.get("branch") == _branch:
                 ledger = existing
-                ledger.setdefault("rounds", [])
-                ledger.setdefault("convergence", {})
+            else:
+                # v8: another branch was pushed last. Before v8 its ledger was
+                # thrown away, so switching branches reset every count; the
+                # round cap must count per branch, so the other branch's
+                # ledger is parked under "other_branches" and this branch's
+                # own parked ledger, if any, is restored. The top level stays
+                # the current branch's ledger, exactly as before.
+                _parked = existing.pop("other_branches", None)
+                _parked = _parked if isinstance(_parked, dict) else {}
+                _prev = existing.pop("branch", None)
+                if _prev:
+                    _parked[_prev] = existing
+                _mine = _parked.pop(_branch, None)
+                if isinstance(_mine, dict):
+                    ledger.update(_mine)
+                    ledger["branch"] = _branch
+                if _parked:
+                    ledger["other_branches"] = _parked
+            ledger.setdefault("rounds", [])
+            ledger.setdefault("convergence", {})
     except (OSError, json.JSONDecodeError):
         pass
+# Valid JSON of the wrong shape (e.g. "rounds" not a list) is as corrupt as
+# invalid JSON: start this branch fresh, but keep other branches' ledgers.
+if not isinstance(ledger.get("rounds"), list) or not all(isinstance(_r, dict) for _r in ledger["rounds"]):
+    _keep = ledger.get("other_branches")
+    ledger = {"branch": _branch, "rounds": [], "convergence": {}}
+    if isinstance(_keep, dict):
+        ledger["other_branches"] = _keep
+if not isinstance(ledger.get("convergence"), dict):
+    ledger["convergence"] = {}
+if "uncounted_runs" in ledger and not isinstance(ledger["uncounted_runs"], list):
+    ledger["uncounted_runs"] = []
+if "other_branches" in ledger and not isinstance(ledger["other_branches"], dict):
+    del ledger["other_branches"]
+
+# v8: the review-round cap the hook applied to this push, recorded so a reader
+# knows whether another round will follow. None from an older caller.
+_mode = (os.environ.get("WINGMAN_MODE") or "").strip() or None
+try:
+    max_rounds = int(os.environ.get("WINGMAN_MAX_ROUNDS") or "")
+except ValueError:
+    max_rounds = None
 
 def _zero_p1_streak(rs):
     n = 0
@@ -782,6 +1100,9 @@ if review_counted:
         "p3_count": p3_count,
         "ci_status": ci_status_obj["state"],
         "finding_ids": finding_ids,
+        # v8: fingerprint of `git diff <base>...HEAD`; the hook skips the next
+        # push when it is unchanged. None when the base could not be resolved.
+        "diff_sha": _v("WINGMAN_DIFF_SHA"),
     }
     ledger["rounds"].append(new_round)
 
@@ -887,6 +1208,12 @@ if prompt_delivered is False:
         "related-path audit.{} Upgrade the reviewer CLI and push again.".format(
             prompt_error or "usage error", _ex)
     )
+if review_counted and max_rounds is not None and round_number >= max_rounds:
+    notices.append(
+        f"[ROUND CAP] Round {round_number} of {max_rounds} ({_mode or 'advisory'} "
+        "mode): this is the last Wingman review this branch gets. Fix what is "
+        "cheap and record the rest; raise WINGMAN_MAX_ROUNDS for more rounds."
+    )
 if (os.environ.get("WINGMAN_TOOL") or "") == "claude":
     notices.append(
         "[CROSS-MODEL NOTE] reviewer 'claude' may match the code author — "
@@ -948,6 +1275,9 @@ data = {
         "consecutive_zero_p1_rounds": consecutive_zero_p1,
         "stagnation_ids": stagnation_ids,
         "trend": trend,
+        # v8: the cap this push ran under (null from an older caller).
+        "mode": _mode,
+        "max_rounds": max_rounds,
     },
     "exemptions": exemption_ids,
     "exemptions_not_delivered": exemptions_not_delivered,
@@ -969,6 +1299,10 @@ with open(os.environ["WINGMAN_REVIEW_FILE"], "w") as f:
 WINGMAN_PYEOF
     }
 
-    _wingman_run &
+    if _wingman_gate; then
+        _wingman_mark_start
+        _wingman_run &
+        _wingman_bg_pid=$!
+    fi
 fi
 # --- End Wingman ---

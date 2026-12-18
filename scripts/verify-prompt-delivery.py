@@ -27,7 +27,10 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 HOOK = REPO / "assets" / "pre-push.sample"
-BACKGROUND = "    _wingman_run &\n"
+# The hook launches the review in the background and records its pid; the
+# verifier runs it in the foreground instead, so there is no pid to record.
+BACKGROUND = "        _wingman_run &\n        _wingman_bg_pid=$!\n"
+FOREGROUND = "        _wingman_run\n        _wingman_bg_pid=\"\"\n"
 
 EXEMPTIONS = """exemptions:
   - id: "vendored-skills"
@@ -104,7 +107,7 @@ def run_hook(codex_script: str, model: str | None = None) -> tuple[dict, list[li
             f.chmod(0o755)
         # Foreground, so the artifact exists when the hook returns.
         hook = tmp_path / "pre-push"
-        hook.write_text("#!/bin/bash\n" + hook_text.replace(BACKGROUND, "    _wingman_run\n"))
+        hook.write_text("#!/bin/bash\n" + hook_text.replace(BACKGROUND, FOREGROUND))
         git = ["git", "-C", str(work)]
         subprocess.run(git + ["init", "-q", "-b", "main"], check=True)
         subprocess.run(git + ["-c", "user.email=t@e", "-c", "user.name=t",
@@ -114,13 +117,15 @@ def run_hook(codex_script: str, model: str | None = None) -> tuple[dict, list[li
         env = dict(os.environ)
         env.update(PATH=f"{fakebin}{os.pathsep}{env['PATH']}", FAKE_LOG=str(log),
                    WINGMAN_REVIEWER="codex")
+        for var in ("WINGMAN_MODE", "WINGMAN_MAX_ROUNDS", "WINGMAN_FORCE"):
+            env.pop(var, None)
         env.pop("WINGMAN_MODEL", None)
         if model:
             env["WINGMAN_MODEL"] = model
         subprocess.run(["bash", str(hook)], cwd=work, env=env, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         arts = sorted((work / ".reviews").glob("*.json"))
-        arts = [a for a in arts if a.name != "_convergence.json"]
+        arts = [a for a in arts if not a.name.startswith("_")]
         if len(arts) != 1:
             raise SystemExit(f"FAIL: expected one artifact, found {[a.name for a in arts]}")
         calls, cur = [], []

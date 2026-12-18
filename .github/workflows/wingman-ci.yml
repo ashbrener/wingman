@@ -56,6 +56,9 @@ jobs:
       - name: verify codex receives the prompt (and a fallback says when it does not)
         run: python3 scripts/verify-prompt-delivery.py
 
+      - name: verify the review-round cap, mode, PR and unchanged-diff gates (hook v8)
+        run: python3 scripts/verify-round-cap.py
+
       - name: py_compile payload heredoc
         run: python3 -c "import py_compile; py_compile.compile('/tmp/extracted.py', doraise=True)"
 
@@ -78,7 +81,7 @@ jobs:
         run: python3 -c "import py_compile; py_compile.compile('/tmp/extracted-exempt.py', doraise=True)"
 
   install-smoke:
-    name: install-smoke (fresh / v1->v7 / v2->v7 / v3->v7 / --force / exemptions / convergence / reviewer.tool)
+    name: install-smoke (fresh / v1->v8 / v2->v8 / v3->v8 / v4 lowercase end / unterminated block / --force / exemptions / convergence / reviewer.tool)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -122,7 +125,7 @@ jobs:
           "$WINGMAN_SRC/scripts/install.sh"
           HOOK=".git/hooks/pre-push"
           test -f "$HOOK" || { echo "hook missing"; exit 1; }
-          assert_contains "$HOOK" "# wingman-hook-version: 7"
+          assert_contains "$HOOK" "# wingman-hook-version: 8"
           assert_contains "$HOOK" "WINGMAN_REVIEW_INPUT"
           assert_contains "$HOOK" "WINGMAN_REVIEWER"
           assert_contains "$HOOK" "gemini|claude)"
@@ -143,7 +146,7 @@ jobs:
           echo "::endgroup::"
 
           # --- Scenario 2: v1 -> v3 upgrade ---
-          echo "::group::v1 -> v7 upgrade"
+          echo "::group::v1 -> v8 upgrade"
           rm -rf "$WORK" && WORK=$(mktemp -d) && cd "$WORK"
           git init -q -b main && git config user.email ci@e.com && git config user.name ci
           git commit -q --allow-empty -m init
@@ -158,7 +161,7 @@ jobs:
           assert_contains .git/hooks/pre-push 'REVIEW_OUTPUT="$REVIEW_OUTPUT"'
           assert_not_contains .git/hooks/pre-push "# wingman-hook-version: 3"
           "$WINGMAN_SRC/scripts/install.sh"
-          assert_contains .git/hooks/pre-push "# wingman-hook-version: 7"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 8"
           assert_contains .git/hooks/pre-push "WINGMAN_REVIEW_INPUT"
           assert_not_contains .git/hooks/pre-push 'REVIEW_OUTPUT="$REVIEW_OUTPUT"'
           [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block after upgrade"; exit 1; }
@@ -168,7 +171,7 @@ jobs:
           # Reproduces the upgrade path most users will hit: the v2 hook is
           # already installed (from the previous wingman release) and the
           # installer must strip-and-replace it in place.
-          echo "::group::v2 -> v7 upgrade"
+          echo "::group::v2 -> v8 upgrade"
           rm -rf "$WORK" && WORK=$(mktemp -d) && cd "$WORK"
           git init -q -b main && git config user.email ci@e.com && git config user.name ci
           git commit -q --allow-empty -m init
@@ -184,16 +187,16 @@ jobs:
           assert_not_contains .git/hooks/pre-push "# wingman-hook-version: 3"
           assert_not_contains .git/hooks/pre-push "WINGMAN_CONVERGENCE_FILE"
           "$WINGMAN_SRC/scripts/install.sh"
-          assert_contains .git/hooks/pre-push "# wingman-hook-version: 7"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 8"
           assert_not_contains .git/hooks/pre-push "# wingman-hook-version: 2"
           assert_contains .git/hooks/pre-push "WINGMAN_CONVERGENCE_FILE"
           assert_contains .git/hooks/pre-push "WINGMAN_EXEMPTIONS_FILE"
-          [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block after v2->v7 upgrade"; exit 1; }
+          [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block after v2->v8 upgrade"; exit 1; }
           test -f .wingman-exemptions.yaml.sample || { echo "exemption sample not copied on upgrade"; exit 1; }
           echo "::endgroup::"
 
-          # --- Scenario 3b: v3 -> v7 upgrade (+ data preservation) ---
-          echo "::group::v3 -> v7 upgrade"
+          # --- Scenario 3b: v3 -> v8 upgrade (+ data preservation) ---
+          echo "::group::v3 -> v8 upgrade"
           rm -rf "$WORK" && WORK=$(mktemp -d) && cd "$WORK"
           git init -q -b main && git config user.email ci@e.com && git config user.name ci
           git commit -q --allow-empty -m init
@@ -213,14 +216,64 @@ jobs:
           _seed_a=$(cat .reviews/2026-01-01-000000-feat-x.json)
           _seed_b=$(cat .reviews/_convergence.json)
           "$WINGMAN_SRC/scripts/install.sh"
-          assert_contains .git/hooks/pre-push "# wingman-hook-version: 7"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 8"
           assert_not_contains .git/hooks/pre-push "# wingman-hook-version: 3"
           assert_contains .git/hooks/pre-push "WINGMAN_REVIEWER"
-          [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block after v3->v7 upgrade"; exit 1; }
+          [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block after v3->v8 upgrade"; exit 1; }
           # Data preservation: prior review files untouched.
           test -f .reviews/2026-01-01-000000-feat-x.json || { echo "prior review file lost on upgrade"; exit 1; }
           [ "$(cat .reviews/2026-01-01-000000-feat-x.json)" = "$_seed_a" ] || { echo "review file mutated on upgrade"; exit 1; }
           [ "$(cat .reviews/_convergence.json)" = "$_seed_b" ] || { echo "convergence ledger mutated on upgrade"; exit 1; }
+          echo "::endgroup::"
+
+          # --- Scenario 3c: lowercase end marker keeps the user's trailing lines ---
+          # A real v4 install ended its block with "# --- end Wingman ---". The
+          # old case-sensitive sed found no end marker and deleted from the
+          # block to the END OF THE FILE, taking the user's own lines with it.
+          echo "::group::lowercase end marker keeps trailing user lines"
+          rm -rf "$WORK" && WORK=$(mktemp -d) && cd "$WORK"
+          git init -q -b main && git config user.email ci@e.com && git config user.name ci
+          git commit -q --allow-empty -m init
+          mkdir -p .git/hooks
+          {
+              echo "#!/bin/bash"
+              echo "./scripts/user-before.sh"
+              git -C "$WINGMAN_SRC" show cecca40:assets/pre-push.sample | sed 's/^# --- End Wingman ---$/# --- end Wingman ---/'
+              echo "make test-user-after"
+              echo "./scripts/another-user-script.sh"
+          } > .git/hooks/pre-push
+          assert_contains .git/hooks/pre-push "# --- end Wingman ---"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 4"
+          "$WINGMAN_SRC/scripts/install.sh"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 8"
+          assert_not_contains .git/hooks/pre-push "# wingman-hook-version: 4"
+          assert_contains .git/hooks/pre-push "./scripts/user-before.sh"
+          assert_contains .git/hooks/pre-push "make test-user-after"
+          assert_contains .git/hooks/pre-push "./scripts/another-user-script.sh"
+          [ "$(count_blocks .git/hooks/pre-push)" = "1" ] || { echo "expected 1 block"; exit 1; }
+          ls .git/wingman-backups/pre-push.bak-* >/dev/null 2>&1 || { echo "no backup written"; exit 1; }
+          grep -qF "make test-user-after" .git/wingman-backups/pre-push.bak-* || { echo "backup lacks user lines"; exit 1; }
+          if ls .git/hooks/*.bak-* >/dev/null 2>&1; then echo "backup left in the hooks directory"; exit 1; fi
+          echo "::endgroup::"
+
+          # --- Scenario 3d: a block with no end marker is refused, file untouched ---
+          echo "::group::unterminated block refused"
+          rm -rf "$WORK" && WORK=$(mktemp -d) && cd "$WORK"
+          git init -q -b main && git config user.email ci@e.com && git config user.name ci
+          git commit -q --allow-empty -m init
+          mkdir -p .git/hooks
+          {
+              echo "#!/bin/bash"
+              git -C "$WINGMAN_SRC" show cecca40:assets/pre-push.sample | grep -v "^# --- End Wingman ---$"
+              echo "make test-user-after"
+          } > .git/hooks/pre-push
+          _before=$(cat .git/hooks/pre-push)
+          if "$WINGMAN_SRC/scripts/install.sh" > /tmp/unterminated.out 2>&1; then
+              echo "installer should refuse an unterminated block"; cat /tmp/unterminated.out; exit 1
+          fi
+          grep -q "has no end marker" /tmp/unterminated.out || { echo "no clear message"; cat /tmp/unterminated.out; exit 1; }
+          [ "$(cat .git/hooks/pre-push)" = "$_before" ] || { echo "hook changed despite refusal"; exit 1; }
+          if ls .git/wingman-backups/* .git/hooks/*.bak-* >/dev/null 2>&1; then echo "backup written on refusal"; exit 1; fi
           echo "::endgroup::"
 
           # --- Scenario 4: --force replaces ---
@@ -230,7 +283,7 @@ jobs:
           git commit -q --allow-empty -m init
           "$WINGMAN_SRC/scripts/install.sh"
           "$WINGMAN_SRC/scripts/install.sh" --force
-          assert_contains .git/hooks/pre-push "# wingman-hook-version: 7"
+          assert_contains .git/hooks/pre-push "# wingman-hook-version: 8"
           BLOCKS=$(count_blocks .git/hooks/pre-push)
           [ "$BLOCKS" = "1" ] || { echo "expected exactly 1 wingman block after --force, got $BLOCKS"; exit 1; }
           echo "::endgroup::"

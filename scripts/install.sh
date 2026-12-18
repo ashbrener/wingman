@@ -91,11 +91,52 @@ _extract_version() {
 
 SAMPLE_VERSION=$(_extract_version "$WINGMAN_SAMPLE")
 
+# Both markers are matched case-insensitively: a real v4 hook ends its block
+# with "# --- end Wingman ---". The old `sed '/start/,/# --- End Wingman ---/d'`
+# matched the end case-sensitively, found none, and deleted from the start
+# marker to the END OF THE FILE, silently taking the user's own hook lines
+# (a test call, another script) with it.
+WINGMAN_END_MARKER="# --- end wingman ---"
+
+_print_without_wingman_block() {
+    # $1: file, $2: start marker (lowercase). Prints the file minus every
+    # Wingman block. Exits 1, printing nothing useful, when a block has no
+    # end marker: never guess where it ends.
+    awk -v start="$2" -v end="$WINGMAN_END_MARKER" '
+        { l = tolower($0) }
+        !inblock && index(l, start) { inblock = 1; next }
+        inblock { if (index(l, end)) inblock = 0; next }
+        { print }
+        END { exit inblock ? 1 : 0 }
+    ' "$1"
+}
+
+_backup_hook() {
+    # $1: hook file. Copies it to <git dir>/wingman-backups/<name>.bak-<timestamp>
+    # before any rewrite or removal. Under .git/, never beside the hook: a
+    # hooks directory may be tracked (.husky, .githooks, core.hooksPath), and
+    # a backup there would be committed.
+    local _dir _backup
+    _dir="$(git rev-parse --git-common-dir)/wingman-backups"
+    mkdir -p "$_dir"
+    _backup="$_dir/$(basename "$1").bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$1" "$_backup"
+    echo "Backed up $1 to $_backup"
+}
+
 _strip_wingman_block() {
-    # $1: file path — removes the Wingman block in place.
+    # $1: file path — removes the Wingman block in place, after a backup.
+    # Refuses (exit 1, file untouched) when the block has no end marker.
     local _tmp
     _tmp=$(mktemp -t wingman-hook.XXXXXX)
-    sed '/# --- Wingman: Codex review/,/# --- End Wingman ---/d' "$1" > "$_tmp"
+    if ! _print_without_wingman_block "$1" "# --- wingman: codex review" > "$_tmp"; then
+        rm -f "$_tmp"
+        echo "Error: the Wingman block in $1 has no end marker ('# --- End Wingman ---')." >&2
+        echo "       Refusing to guess where it ends; $1 was NOT changed." >&2
+        echo "       Add the end marker after the Wingman block (or remove the block by hand), then re-run." >&2
+        exit 1
+    fi
+    _backup_hook "$1"
     # Trim trailing blank lines so re-append doesn't accumulate whitespace.
     awk 'BEGIN{blank=0} { if ($0 ~ /^[[:space:]]*$/) { blank++ } else { for (i=0;i<blank;i++) print ""; blank=0; print } }' "$_tmp" > "$1"
     rm -f "$_tmp"
@@ -148,9 +189,19 @@ fi
 # --- Remove old post-commit hook if it has Wingman block ---
 OLD_HOOK="$HOOKS_DIR/post-commit"
 if [ -f "$OLD_HOOK" ] && grep -q "$MARKER" "$OLD_HOOK"; then
-    # Check if the file ONLY contains the Wingman block (plus shebang)
-    NON_WINGMAN_LINES=$(sed '/# --- Wingman/,/# --- End Wingman ---/d' "$OLD_HOOK" | grep -cvE '^(#!/|$)')
-    if [ "$NON_WINGMAN_LINES" -eq 0 ]; then
+    # Check if the file ONLY contains the Wingman block (plus shebang).
+    # An unterminated block is never treated as "everything to the end of the
+    # file": that miscounted the user's own lines as Wingman's and removed them.
+    if NON_WINGMAN_TEXT=$(_print_without_wingman_block "$OLD_HOOK" "# --- wingman"); then
+        NON_WINGMAN_LINES=$(printf '%s\n' "$NON_WINGMAN_TEXT" | grep -cvE '^(#!/|$)' || true)
+    else
+        NON_WINGMAN_LINES="unterminated"
+    fi
+    if [ "$NON_WINGMAN_LINES" = "unterminated" ]; then
+        echo "Warning: the Wingman block in $OLD_HOOK has no end marker; it was NOT changed."
+        echo "  Remove the old Wingman block from $OLD_HOOK by hand."
+    elif [ "$NON_WINGMAN_LINES" -eq 0 ]; then
+        _backup_hook "$OLD_HOOK"
         rm "$OLD_HOOK"
         # Also remove symlink if it exists
         OLD_LINK=".git/hooks/post-commit"

@@ -12,3 +12,5 @@ node_modules/
 # Local spec-kit / linear dev tooling — not part of the published plugin
 .specify/
 CLAUDE.md
+__pycache__/
+*.pyc

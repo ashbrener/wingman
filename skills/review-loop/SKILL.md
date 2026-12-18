@@ -19,14 +19,20 @@ in the repo's `pre-push` hook), the review runs in the background and
 finishes ~60-120 seconds later. The agent MUST:
 
 1. Return control to the user immediately after `git push` completes
-   (the hook is non-blocking — don't wait for the review).
+   (the hook is non-blocking — don't wait for the review). If the push
+   output has a `Wingman: review skipped, ...` line (hook v8+: mode off,
+   round cap reached, or diff unchanged), no review is coming: relay that
+   line once and stop here.
 2. Tell the user: *"Pushed. Wingman review running in the background;
    I'll surface the findings table here when it's ready."*
 3. Schedule a follow-up check (e.g. `ScheduleWakeup(delaySeconds: 120)`)
    that re-enters this skill.
 4. On wake-up, scan `.reviews/*.json` for the latest file whose `status`
    is `needs_categorization`; if present, proceed to Step 1 below and
-   render the findings table inline in chat, unprompted.
+   render the findings table inline in chat, unprompted. If no new
+   artifact appeared, the hook skipped the review in the background (no
+   open PR, or a draft PR; it prints one `Wingman:` line saying so). Say so
+   once, and don't keep checking.
 
 This makes the review an ambient part of the push flow, not a manual
 step the developer has to remember.
@@ -44,9 +50,17 @@ Review INTENSITY is set by `WINGMAN_MODE` (env var → a `.wingman-mode` repo fi
 
 | Mode | When | Behavior |
 |---|---|---|
-| `off` | Early — pre-users, iterating fast | Skip review entirely. Say so once per session; never nag. |
-| `advisory` *(default)* | Maturing — real consumers, shipping | ONE round per PR. Surface findings, fix what's cheap and obviously right, record the rest, move on. |
-| `strict` | Mature — artifacts that propagate to other repos, destructive paths, security surfaces | Round per push, converging while findings keep landing. Still advisory: the author decides when to stop. |
+| `off` | Early — pre-users, iterating fast | The hook never reviews. Say so once per session; never nag. |
+| `advisory` *(default)* | Maturing — real consumers, shipping | ONE round per PR (the hook's cap). Surface findings, fix what's cheap and obviously right, record the rest, move on. |
+| `strict` | Mature — artifacts that propagate to other repos, destructive paths, security surfaces | Up to 2 rounds per PR (the hook's cap). Still advisory: the author decides when to stop. |
+
+Since hook v8 the hook enforces this itself. `WINGMAN_MAX_ROUNDS` (env var → a
+`.wingman-max-rounds` repo file → the mode's default) overrides the number of
+rounds; failed runs never count. The hook also skips draft PRs, branches with no
+open PR (when `gh` can tell), and a diff unchanged since the last round.
+`WINGMAN_FORCE=1` passes those three checks but never the cap. An artifact whose
+notices include `[ROUND CAP]` is the last review this branch gets: never tell
+the user to push again for another round. Raising the cap is their call.
 
 Whatever the mode, look harder at findings in **destructive paths** (delete /
 overwrite / migrate), **artifacts this repo stamps into other repos** (a defect
@@ -62,15 +76,15 @@ PRs. A deferral is an audit trail, not debt blocking the merge.
 
 <!-- CURRENT_HOOK_VERSION: keep in sync with the wingman-hook-version stamp in assets/pre-push.sample -->
 
-The current Wingman hook version is **7** (artifact schema 4). Before gathering findings, read the
+The current Wingman hook version is **8** (artifact schema 4). Before gathering findings, read the
 installed `pre-push` hook (the file containing the `# --- Wingman: Codex review`
 marker — check `git config core.hooksPath`, then `.git-hooks/`, `.githooks/`,
 `.husky/`, `.git/hooks/`) and find its `# wingman-hook-version: N` stamp.
 
-If `N` is missing or **less than 7**, surface a one-line, non-blocking notice
+If `N` is missing or **less than 8**, surface a one-line, non-blocking notice
 before continuing:
 
-> ⚠️ Your Wingman hook is v`N` (latest is v7). Run `/wingman:review-setup` to
+> ⚠️ Your Wingman hook is v`N` (latest is v8). Run `/wingman:review-setup` to
 > upgrade — it's in-place, keeps exactly one hook block, and preserves your
 > `.reviews/` data.
 
